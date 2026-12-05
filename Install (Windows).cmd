@@ -21,7 +21,7 @@ if not exist "%UV%" goto fail
 
 :have_uv
 echo Setting up Python in %VENV% ...
-"%UV%" venv --quiet --python 3.12 --allow-existing "%VENV%" || goto fail
+if not exist "%PY%" "%UV%" venv --quiet --python 3.12 "%VENV%" || goto fail
 "%UV%" pip install --quiet --python "%PY%" --reinstall-package canvas-mcp ./shared || goto fail
 echo.
 "%PY%" -m canvas_mcp install || goto fail

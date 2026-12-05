@@ -26,7 +26,7 @@ fi
 [ -x "$UV" ] || fail
 
 echo "Setting up Python in $VENV ..."
-"$UV" venv --quiet --python 3.12 --allow-existing "$VENV" || fail
+[ -x "$PY" ] || "$UV" venv --quiet --python 3.12 "$VENV" || fail
 "$UV" pip install --quiet --python "$PY" --reinstall-package canvas-mcp ./shared || fail
 echo
 "$PY" -m canvas_mcp install || fail

@@ -46,6 +46,8 @@ async def main() -> int:
         current = [ln.split(" | ")[0] for ln in courses.splitlines() if ln.endswith("| current")]
         cid = current[0] if current else courses.splitlines()[2].split(" | ")[0]
         await call("get_deadlines", {})
+        await call("open_tasks", {})
+        await call("whats_new", {"mark_seen": False})
         await call("get_grades", {})
         await call("get_grades", {"course_id": cid})
         await call("course_overview", {"course_id": cid})
@@ -63,6 +65,7 @@ async def main() -> int:
         aid = next(iter(re.findall(r'"id":"?(\d+)', assigns)), None)
         if aid:
             await call("get_assignment", {"course_id": cid, "assignment_id": aid})
+            await call("assignment_brief", {"course_id": cid, "assignment_id": aid, "max_chars": 3000})
             await call("submit_assignment", {"course_id": cid, "assignment_id": aid, "submission_type": "online_text_entry",
                                              "text_body": "smoke test"}, expect_ok=False)
         gsl = await call("gradescope_list", {})

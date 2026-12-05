@@ -24,7 +24,7 @@ from mcp_types import ToolAnnotations
 from . import gradescope as gsmod
 from . import writes
 from .client import Canvas, CanvasError
-from .config import get_secret, load_settings
+from .config import CONFIG_DIR, get_secret, load_settings
 from .downloads import FILE_LINK_RE, Downloader, safe
 from .extract import extract_links, extract_text, html_to_text, kind_of
 
@@ -65,6 +65,8 @@ content: read_url. Save to disk: download (Canvas files/courses, Gradescope assi
 Many classes collect work and post grades on Gradescope. get_deadlines, get_assignment, get_grades and
 grade_report already include the matching Gradescope status (GS column/field). Never call work missing or
 unsubmitted without checking it; if a note says Gradescope was NOT checked, say so.
+To-dos: open_tasks (only unfinished work). Periodic checks: whats_new (only changes since the last check).
+To do an assignment: assignment_brief, write the work, save_draft, then submit (the user still confirms).
 "What's my grade": call grade_report, compute the weighted grade yourself from the syllabus policy, show the
 breakdown and assumptions. Writes (submit_assignment, gradescope_submit, upload_file, send_message,
 post_discussion_reply) only when the user asked: they pop up a Yes/No dialog on the user's computer. Never
@@ -515,43 +517,111 @@ async def get_assignment(course_id: str, assignment_id: str) -> str:
     return _out(_prune(out))
 
 
+def _score(s: dict, a: dict) -> str:
+    sc = s.get("score")
+    return f"{_num(sc) if sc is not None else '-'}/{_num(a.get('points_possible'))}"
+
+
+def _group_text(g: dict, gsc: list[dict], detail: bool, now: datetime) -> str:
+    """One Canvas assignment group. Condensed: totals + only the items that matter (not full marks, missing,
+    late, excused, overdue-ungraded, Gradescope-matched; lowest scores when drop rules exist).
+    detail=True: every item."""
+    rules = {k: v for k, v in (g.get("rules") or {}).items() if v and k != "never_drop"}
+    head = f"{g.get('name')} {_num(g.get('group_weight'))}%" + (f" rules={rules}" if rules else "")
+    items = g.get("assignments") or []
+    if not items:
+        return head + ": no Canvas items (grades may be on Gradescope)"
+    if detail:
+        rows = [[a["id"], a.get("name"), _score(a.get("submission") or {}, a), _sub_status(a.get("submission") or {}),
+                 (_t(a.get("due_at")) or "")[:10], "; ".join(_gs_status(r) for r in _gs_match(gsc, a.get("name") or "")),
+                 "omit" if a.get("omit_from_final_grade") else ""] for a in items]
+        return f"## {head}\n" + _tbl(["id", "name", "score", "status", "due", "GS", "final"], rows)
+    got = pts = 0.0
+    graded, upcoming, waiting, omitted, notes, pcts = 0, 0, 0, 0, [], []
+    for a in items:
+        s = a.get("submission") or {}
+        pp = a.get("points_possible") or 0
+        sc = s.get("score")
+        gs = "; ".join(_gs_status(r) for r in _gs_match(gsc, a.get("name") or ""))
+        if a.get("omit_from_final_grade"):
+            omitted += 1
+        if s.get("excused"):
+            notes.append(f"{a['id']} {a.get('name')} excused")
+            continue
+        if sc is not None:
+            graded += 1
+            got += sc
+            pts += pp
+            if pp:
+                pcts.append((sc / pp, f"{a['id']} {a.get('name')} {_score(s, a)}"))
+            if sc < pp or s.get("late") or gs:
+                notes.append(f"{a['id']} {a.get('name')} {_score(s, a)}" + (" late" if s.get("late") else "")
+                             + (f" GS:{gs}" if gs else ""))
+            continue
+        due = _parse_dt(a.get("due_at"))
+        if s.get("missing") or (due and due < now and not s.get("submitted_at")):
+            notes.append(f"{a['id']} {a.get('name')} -/{_num(pp)} {'MISSING' if s.get('missing') else 'not submitted'}"
+                         f" due {(_t(a.get('due_at')) or '')[:10]}" + (f" GS:{gs}" if gs else ""))
+        elif due and due < now:
+            waiting += 1
+            if gs:
+                notes.append(f"{a['id']} {a.get('name')} -/{_num(pp)} submitted, ungraded GS:{gs}")
+        else:
+            upcoming += 1
+            if gs:
+                notes.append(f"{a['id']} {a.get('name')} upcoming GS:{gs}")
+    line = f"{head}: {_num(round(got, 2))}/{_num(round(pts, 2))} pts over {graded} graded"
+    if waiting:
+        line += f", {waiting} submitted awaiting grade"
+    if upcoming:
+        line += f", {upcoming} upcoming"
+    if omitted:
+        line += f", {omitted} marked omit-from-final"
+    if rules and pcts:
+        low = [x[1] for x in sorted(pcts)[:3]]
+        line += " | lowest: " + "; ".join(low)
+    if notes:
+        more = len(notes) - 12
+        line += "\n  " + "\n  ".join(notes[:12]) + (f"\n  +{more} more (detail=true)" if more > 0 else "")
+    return line
+
+
+def _gs_text(gsc: list[dict], detail: bool = False) -> list[str]:
+    def due(r):
+        return (_t((r["due_dates"] or [None])[0]) or "")[:10]
+    if detail:
+        return [f"## Gradescope {g['course'].get('short_name')} (gs course {g['course']['id']})\n" +
+                _tbl(["id", "name", "score/status", "due", "late due"],
+                     [[r["assignment_id"], r["name"], _gs_status(r), due(r),
+                       _t(r["due_dates"][1]) if len(r["due_dates"]) > 1 else ""] for r in g["assignments"]])
+                for g in gsc]
+    return [f"Gradescope {g['course'].get('short_name')} (gs {g['course']['id']}): " +
+            "; ".join(f"{r['name']} {_gs_status(r)}" + ("" if r.get("score") is not None or not due(r) else f" due {due(r)}")
+                      for r in g["assignments"]) for g in gsc]
+
+
 @tool()
-async def get_grades(course_id: str | None = None) -> str:
-    """Grades. No course_id: grade in every course. With course_id: every assignment's score, status and
-    group weights, plus the matching Gradescope scores."""
+async def get_grades(course_id: str | None = None, detail: bool = False) -> str:
+    """Grades. No course_id: grade in every course. With course_id: per-group totals plus only the notable items
+    (not full marks, missing, late, ungraded) and Gradescope scores; detail=true lists every assignment."""
     if not course_id:
         enr, idx = await asyncio.gather(
             canvas.get_all("/users/self/enrollments", {"type": ["StudentEnrollment"], "state": ["active", "completed"]}),
             _course_index())
         rows = [[e.get("course_id"), (idx.get(str(e.get("course_id"))) or {}).get("course_code"),
                  ((idx.get(str(e.get("course_id"))) or {}).get("term") or {}).get("name"),
-                 (e.get("grades") or {}).get("current_grade"), _num((e.get("grades") or {}).get("current_score")),
-                 (e.get("grades") or {}).get("final_grade")] for e in enr]
+                 (e.get("grades") or {}).get("current_grade"), _num((e.get("grades") or {}).get("current_score"))]
+                for e in enr]
         seen: set = set()
         rows = [r for r in rows if r[1] and not (r[0] in seen or seen.add(r[0]))]
-        return _tbl(["course_id", "code", "term", "grade", "score", "final_grade"], rows) + \
-            "\n(Courses that grade on Gradescope may show low/empty Canvas scores: use grade_report for the real grade.)"
+        return _tbl(["course_id", "code", "term", "grade", "score"], rows) + \
+            "\n(Canvas scores miss Gradescope grades: use grade_report for the real grade.)"
     groups, (gsc, note) = await asyncio.gather(
         canvas.get_all(f"/courses/{course_id}/assignment_groups", {"include": ["assignments", "submission"]}),
         _gs_for_canvas_course(course_id))
-    parts = []
-    for g in groups:
-        rows = [[a["id"], a.get("name"), f"{_num((a.get('submission') or {}).get('score'))}/{_num(a.get('points_possible'))}"
-                 if (a.get("submission") or {}).get("score") is not None else f"-/{_num(a.get('points_possible'))}",
-                 _sub_status(a.get("submission") or {}), _t(a.get("due_at")),
-                 "; ".join(_gs_status(r) for r in _gs_match(gsc, a.get("name") or ""))]
-                for a in g.get("assignments") or []]
-        parts.append(f"## {g.get('name')} (weight {_num(g.get('group_weight'))}%)\n" +
-                     _tbl(["id", "name", "score", "status", "due", "GS"], rows))
-    if gsc:
-        for g in gsc:
-            parts.append(f"## Gradescope: {g['course'].get('short_name')} (gs course {g['course']['id']})\n" +
-                         _tbl(["id", "name", "score/status", "due"],
-                              [[r["assignment_id"], r["name"], _gs_status(r), _t((r["due_dates"] or [None])[0])]
-                               for r in g["assignments"]]))
-    if note:
-        parts.append(note)
-    return _out("\n\n".join(parts))
+    now = datetime.now(timezone.utc)
+    parts = [_group_text(g, gsc, detail, now) for g in groups] + _gs_text(gsc, detail) + ([note] if note else [])
+    return _out("\n".join(parts))
 
 
 @tool()
@@ -944,12 +1014,12 @@ _GRADING_WORDS = re.compile(r"grad|weight|%|percent|points?\b|exam|midterm|final
 
 
 @tool()
-async def grade_report(course_id: str) -> str:
-    """All data needed to compute the user's real grade in a course: Canvas groups (weights, drop rules) with
-    each score; matching Gradescope scores; the grading-policy part of the syllabus. YOU then apply the policy
-    (weights, drops, curves, cutoffs), merge Gradescope + Canvas without double-counting (prefer Gradescope when
-    Canvas is ungraded), skip ungraded/future work unless asked to project, and show the breakdown. Canvas's
-    own computed score is often wrong when grades live on Gradescope."""
+async def grade_report(course_id: str, detail: bool = False) -> str:
+    """Everything needed to compute the user's real grade, condensed: Canvas groups (weight, drop rules, points
+    earned/possible, only notable items listed), Gradescope scores, and the syllabus grading policy excerpt.
+    YOU apply the policy (weights, drops, curves, cutoffs), merge Gradescope + Canvas without double-counting,
+    skip upcoming work unless projecting, and show the breakdown. Canvas's own score is often wrong when grades
+    live on Gradescope. Need more? detail=true lists every assignment; read_file/read_url give the full syllabus."""
     async def opt(coro, default):
         try:
             return await coro
@@ -962,31 +1032,17 @@ async def grade_report(course_id: str) -> str:
         opt(canvas.get_all(f"/courses/{course_id}/pages", {"search_term": "syllabus"}, max_items=2), []),
         _gs_for_canvas_course(course_id))
     e = next((x for x in course.get("enrollments") or [] if "student" in (x.get("type") or "").lower()), {})
-    parts = [f"{course.get('name')} ({course.get('course_code')}), {(course.get('term') or {}).get('name')}. "
-             f"Canvas computed: {_num(e.get('computed_current_score'))}% {e.get('computed_current_grade') or ''} "
-             f"(zeros for missing: {_num(e.get('computed_final_score'))}%); weighted groups: "
-             f"{bool(course.get('apply_assignment_group_weights'))}"]
-    if groups is None:
-        parts.append("Canvas assignment groups unavailable.")
-    for g in groups or []:
-        rules = g.get("rules") or {}
-        rows = []
-        for a in g.get("assignments") or []:
-            s = a.get("submission") or {}
-            flags = [x for x in (_sub_status(s), "omit from final" if a.get("omit_from_final_grade") else "",
-                                 "external tool" if "external_tool" in (a.get("submission_types") or []) else "") if x]
-            rows.append([a.get("name"), f"{_num(s.get('score')) if s.get('score') is not None else '-'}/{_num(a.get('points_possible'))}",
-                         ",".join(flags), (_t(a.get("due_at")) or "")[:10]])
-        parts.append(f"## Canvas: {g.get('name')} (weight {_num(g.get('group_weight'))}%"
-                     + (f", rules {rules}" if rules else "") + ")\n" + _tbl(["name", "score", "status", "due"], rows))
-    for g in gsc:
-        parts.append(f"## Gradescope: {g['course'].get('short_name')} {g['course'].get('term') or ''}\n" +
-                     _tbl(["name", "score/status", "due"], [[r["name"], _gs_status(r), (_t((r["due_dates"] or [None])[0]) or "")[:10]]
-                                                           for r in g["assignments"]]))
+    parts = [f"{course.get('course_code')} {(course.get('term') or {}).get('name')}. Canvas says "
+             f"{_num(e.get('computed_current_score'))}% (zeros for missing {_num(e.get('computed_final_score'))}%)"
+             f"{'' if course.get('apply_assignment_group_weights') else '; groups NOT weighted in Canvas'}.",
+             "Canvas groups (id name score):"]
+    now = datetime.now(timezone.utc)
+    parts += [_group_text(g, gsc, detail, now) for g in groups] if groups is not None else ["unavailable"]
+    parts += _gs_text(gsc, detail)
     if note:
         parts.append(note)
     elif not gsc and _gs_connected():
-        parts.append("No matching Gradescope course (see gradescope_list if this class uses one).")
+        parts.append("No matching Gradescope course (gradescope_list if this class uses one).")
 
     # Syllabus: Canvas syllabus page, then syllabus files/pages, deduplicated, reduced to the grading policy
     syl: list[tuple[str, str]] = []
@@ -1004,7 +1060,7 @@ async def grade_report(course_id: str) -> str:
         try:
             data, ctype = await canvas.download(f["url"])
             txt, _ = await asyncio.to_thread(extract_text, data, f.get("display_name") or "f", ctype)
-            return (f"file {f.get('display_name')} (id {f['id']})", txt)
+            return (f"{f['id']} ({f.get('display_name')})", txt)
         except Exception as ex:  # noqa: BLE001
             return (f"file {f.get('display_name')}", f"unreadable: {str(ex)[:120]}")
 
@@ -1016,13 +1072,301 @@ async def grade_report(course_id: str) -> str:
     for src, txt in syl:
         if txt and not any(difflib.SequenceMatcher(None, txt[:3000], k[:3000]).quick_ratio() > 0.85 for _, k in kept):
             kept.append((src, txt))
-    budget = 7000 // max(1, len(kept))
+    budget = (12000 if detail else 3500) // max(1, len(kept))
     for src, txt in kept:
-        parts.append(f"## Syllabus grading policy ({src}; excerpt, read_file/read_url for all)\n" +
-                     _excerpt(txt, _GRADING_WORDS, budget))
+        full = f"read_url /courses/{course_id}/assignments/syllabus" if src == "syllabus page" else "read_file " + src
+        parts.append(f"Syllabus grading excerpt ({src}; full: {full}):\n" + _excerpt(txt, _GRADING_WORDS, budget, 1))
     if not kept:
-        parts.append("No syllabus found automatically: check course_overview modules/files, or ask the user.")
-    return _out("\n\n".join(parts))
+        parts.append("No syllabus found: check course_overview, or ask the user for the grading breakdown.")
+    return _out("\n".join(parts))
+
+
+# ---------------- task management (built for periodic / agent use: small outputs) ----------------
+WATCH_FILE = CONFIG_DIR / "watch.json"
+
+
+async def _current_course_ids() -> list[str]:
+    return [cid for cid, c in (await _course_index()).items() if _is_current(c)]
+
+
+async def _course_assignments(cid: str) -> list[dict]:
+    try:
+        return await canvas.get_all(f"/courses/{cid}/assignments", {"include": ["submission"], "order_by": "due_at"})
+    except CanvasError:
+        return []
+
+
+def _done(s: dict) -> bool:
+    return bool(s.get("submitted_at") or s.get("score") is not None or s.get("excused")
+                or s.get("workflow_state") in ("submitted", "graded", "pending_review"))
+
+
+def _gs_done(r: dict) -> bool:
+    return r.get("score") is not None or bool(r.get("submission_id")) or \
+        (r.get("status") or "").lower() not in ("", "no submission")
+
+
+@tool()
+async def open_tasks(days_ahead: int = 14, overdue_days: int = 7) -> str:
+    """Only the work still to do, across current courses: unsubmitted Canvas assignments (already checked
+    against Gradescope) and unsubmitted Gradescope-only assignments, soonest first. One line each with refs
+    for assignment_brief / submit_assignment / gradescope_submit. overdue_days: how far back overdue work shows."""
+    now = datetime.now(timezone.utc)
+    hi = now + timedelta(days=days_ahead)
+    cids = await _current_course_ids()
+    idx = await _course_index()
+    per = await asyncio.gather(*(_course_assignments(c) for c in cids))
+    gsr = await asyncio.gather(*(_gs_for_canvas_course(c) for c in cids))
+    rows, notes = [], sorted({n for _, n in gsr if n})
+    for cid, assigns, (gsc, _n) in zip(cids, per, gsr):
+        code = idx[cid].get("course_code")
+        names = []
+        for a in assigns:
+            names.append(a.get("name") or "")
+            due = _parse_dt(a.get("due_at"))
+            if not due or due > hi or due < now - timedelta(days=overdue_days):
+                continue
+            if _done(a.get("submission") or {}) or "none" in (a.get("submission_types") or []) \
+                    or "not_graded" in (a.get("submission_types") or []):
+                continue
+            if a.get("locked_for_user") and due < now:
+                continue
+            hits = _gs_match(gsc, a.get("name") or "")
+            if any(_gs_done(r) for r in hits):
+                continue
+            how = "gradescope" if hits else "external tool" if "external_tool" in (a.get("submission_types") or []) else \
+                "/".join(t.replace("online_", "") for t in a.get("submission_types") or [])
+            rows.append((due, [_t(a.get("due_at")), code, a.get("name"), _num(a.get("points_possible")),
+                               "OVERDUE " + how if due < now else how, f"{cid}/{a['id']}"]))
+        for g in gsc:
+            for r in g["assignments"]:
+                due = _parse_dt((r.get("due_dates") or [None])[-1])
+                first = _parse_dt((r.get("due_dates") or [None])[0])
+                if not due or not first or first > hi or due < now or _gs_done(r):
+                    continue
+                if any(_same_item(n, r["name"]) for n in names):
+                    continue
+                rows.append((first, [_t(r["due_dates"][0]), code, r["name"], _num(r.get("max_score")),
+                                     "gradescope" + (" (late ok)" if due != first else ""),
+                                     f"gradescope:{g['course']['id']}:{r['assignment_id']}"]))
+    rows.sort(key=lambda x: x[0])
+    out = _tbl(["due", "course", "name", "pts", "how", "ref"], [r for _, r in rows]) if rows else \
+        f"Nothing left to do in the next {days_ahead} days."
+    return "\n".join([out] + notes)
+
+
+def _snapshot_assign(a: dict) -> list:
+    s = a.get("submission") or {}
+    return [a.get("name"), a.get("due_at"), a.get("points_possible"), s.get("score"), bool(_done(s))]
+
+
+@tool()
+async def whats_new(mark_seen: bool = True) -> str:
+    """What changed since the last check (made for periodic checks): new assignments, changed due dates,
+    new grades, new announcements, new Gradescope assignments/scores. Only changes are returned; the first run
+    saves a baseline. mark_seen=false peeks without updating the baseline."""
+    now = datetime.now(timezone.utc)
+    try:
+        old = json.loads(WATCH_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        old = {}
+    since = _parse_dt(old.get("last")) or now - timedelta(days=7)
+    cids = await _current_course_ids()
+    idx = await _course_index()
+    per, gsr = await asyncio.gather(asyncio.gather(*(_course_assignments(c) for c in cids)),
+                                    asyncio.gather(*(_gs_for_canvas_course(c) for c in cids)))
+    try:
+        anns = await canvas.get_all("/announcements", {"context_codes": [f"course_{c}" for c in cids],
+                                                       "start_date": since.isoformat(), "end_date": now.isoformat()},
+                                    max_items=30) if cids else []
+    except CanvasError:
+        anns = []
+    snap = {f"{cid}/{a['id']}": _snapshot_assign(a) for cid, assigns in zip(cids, per) for a in assigns}
+    gsnap = {f"{g['course']['id']}/{r['assignment_id']}": [r["name"], _gs_status(r), (r.get("due_dates") or [None])[0]]
+             for gsc, _n in gsr for g in gsc for r in g["assignments"]}
+    code = {cid: idx[cid].get("course_code") for cid in cids}
+    lines: list[str] = []
+    if not old:
+        lines.append(f"Baseline saved: tracking {len(snap)} Canvas and {len(gsnap)} Gradescope assignments in "
+                     f"{len(cids)} current courses. Future calls report only changes. Use open_tasks for to-dos.")
+    else:
+        prev, gprev = old.get("assign", {}), old.get("gs", {})
+        for k, v in snap.items():
+            c = code.get(k.split("/")[0])
+            p = prev.get(k)
+            if p is None:
+                lines.append(f"NEW {c}: {v[0]} due {_t(v[1])} ({_num(v[2])} pts) [{k}]")
+                continue
+            if p[1] != v[1]:
+                lines.append(f"DUE CHANGED {c}: {v[0]} {_t(p[1])} -> {_t(v[1])} [{k}]")
+            if p[3] != v[3] and v[3] is not None:
+                lines.append(f"GRADED {c}: {v[0]} {_num(v[3])}/{_num(v[2])} [{k}]")
+        for k, v in gsnap.items():
+            p = gprev.get(k)
+            if p is None:
+                lines.append(f"NEW on Gradescope: {v[0]} due {_t(v[2])} [gradescope:{k.replace('/', ':')}]")
+            elif p[1] != v[1]:
+                lines.append(f"GRADESCOPE {v[0]}: {p[1]} -> {v[1]} [gradescope:{k.replace('/', ':')}]")
+        seen = set(old.get("ann", []))
+        for a in anns:
+            if str(a.get("id")) not in seen:
+                body = html_to_text(a.get("message"))[:200].replace("\n", " ")
+                lines.append(f"ANNOUNCEMENT {code.get((a.get('context_code') or '').removeprefix('course_'), '')}: "
+                             f"{a.get('title')}: {body} [{(a.get('context_code') or '').removeprefix('course_')}/"
+                             f"{a.get('id')}]")
+        if not lines:
+            lines.append(f"No changes since {_t(old.get('last'))}.")
+    lines += sorted({n for _, n in gsr if n})
+    if mark_seen:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        WATCH_FILE.write_text(json.dumps({"last": now.isoformat(), "assign": snap, "gs": gsnap,
+                                          "ann": sorted(set(old.get("ann", [])) | {str(a.get("id")) for a in anns})[-500:]}),
+                              encoding="utf-8")
+    return _out("\n".join(lines))
+
+
+@tool()
+async def assignment_brief(course_id: str, assignment_id: str, max_chars: int = 20000,
+                           download_materials: bool = False) -> str:
+    """Everything needed to DO an assignment in one call: instructions, rubric, submission requirements
+    (types, file extensions, due, attempts, current status incl. Gradescope), and the text of files attached
+    or linked in the instructions (and the Gradescope assignment PDF). download_materials=true also saves those
+    files to the computer and returns their paths. For a Gradescope-only item use
+    read_file('gradescope:<course>:<assignment>') / download('gradescope:<course>:<assignment>')."""
+    (a, sub), (gsc, note) = await asyncio.gather(
+        asyncio.gather(canvas.get(f"/courses/{course_id}/assignments/{assignment_id}"),
+                       canvas.get(f"/courses/{course_id}/assignments/{assignment_id}/submissions/self")),
+        _gs_for_canvas_course(course_id))
+    hits = _gs_match(gsc, a.get("name") or "")
+    types = a.get("submission_types") or []
+    left = a.get("allowed_attempts")
+    req = [f"# {a.get('name')} ({_num(a.get('points_possible'))} pts)",
+           f"Due {_t(a.get('due_at'))}" + (f"; locks {_t(a.get('lock_at'))}" if a.get("lock_at") else "")
+           + f"; submit via {'Gradescope' if hits or 'external_tool' in types else ', '.join(types)}"
+           + (f"; file types {a.get('allowed_extensions')}" if a.get("allowed_extensions") else "")
+           + (f"; attempts {sub.get('attempt') or 0}/{left}" if left and left > 0 else ""),
+           f"Status: Canvas {_sub_status(sub) or 'not submitted'}"
+           + "".join(f"; Gradescope {_gs_status(r)} [gradescope:{r['gs_course']}:{r['assignment_id']}]" for r in hits)
+           + (f"; {note}" if note else "")]
+    if a.get("locked_for_user"):
+        req.append(f"LOCKED: {a.get('lock_explanation')}")
+    if re.search(r"\b(quiz|exam|test)\b", a.get("name") or "", re.I) or a.get("is_quiz_assignment"):
+        req.append("This is a quiz/exam: it can't be completed or submitted for the user.")
+    body = html_to_text(a.get("description")) if a.get("description") else "(no instructions text)"
+    parts = req + ["\n## Instructions", body[:12000]]
+    if a.get("rubric"):
+        parts.append("\n## Rubric\n" + "\n".join(
+            f"- {r.get('description')} ({_num(r.get('points'))}): " +
+            "; ".join(f"{x.get('description')} {_num(x.get('points'))}" for x in r.get("ratings") or [])
+            for r in a["rubric"]))
+    budget = max_chars - sum(len(p) for p in parts)
+    fids = []
+    for u in extract_links(a.get("description") or ""):
+        m = FILE_LINK_RE.search(u)
+        if m and canvas.is_canvas_url(u) and m.group(2) not in fids:
+            fids.append(m.group(2))
+
+    mat_dir = downloader.root / "Assignments" / safe(f"{a.get('name')} ({course_id}-{assignment_id})")
+    saved: list[str] = []
+
+    def keep(name: str, data: bytes) -> None:
+        if download_materials:
+            mat_dir.mkdir(parents=True, exist_ok=True)
+            p = mat_dir / safe(name)
+            p.write_bytes(data)
+            saved.append(str(p))
+
+    async def ftext(fid):
+        try:
+            meta = await _file_meta(fid, course_id)
+            data, ctype = await canvas.download(meta["url"])
+            keep(meta.get("display_name") or fid, data)
+            txt, _ = await asyncio.to_thread(extract_text, data, meta.get("display_name") or fid, ctype)
+            return f"## File {meta.get('display_name')} (file {fid})", txt
+        except Exception as e:  # noqa: BLE001
+            return f"## File {fid}", f"unreadable: {str(e)[:100]}"
+
+    async def gstext(r):
+        try:
+            title, fl = await gsmod.assignment_files(gs, r["gs_course"], r["assignment_id"])
+            f = next((x for x in fl if x["kind"] == "assignment"), None)
+            if not f:
+                return None
+            data = await gsmod.fetch_file(gs, f["url"])
+            keep(f["name"], data)
+            txt, _ = await asyncio.to_thread(extract_text, data, f["name"], "application/pdf")
+            return f"## Gradescope assignment PDF (gradescope:{r['gs_course']}:{r['assignment_id']})", txt
+        except Exception:  # noqa: BLE001
+            return None
+    extras = [x for x in await asyncio.gather(*(ftext(f) for f in fids[:4]), *(gstext(r) for r in hits[:1])) if x]
+    for head, txt in extras:
+        share = max(800, budget // max(1, len(extras)))
+        parts.append(f"\n{head}\n{txt[:share]}" + (f"\n...[+{len(txt) - share} chars: read_file for the rest]"
+                                                   if len(txt) > share else ""))
+    if len(fids) > 4:
+        parts.append(f"(+{len(fids) - 4} more linked files: {', '.join(fids[4:])})")
+    if saved:
+        parts.insert(3, "Saved materials: " + "; ".join(saved))
+    return _out("\n".join(parts), limit=max_chars + 2000)
+
+
+def _md_to_html(text: str) -> str:
+    import html as _h
+    out = []
+    for ln in text.splitlines():
+        m = re.match(r"^(#{1,3})\s+(.*)", ln)
+        if m:
+            out.append(f"<h{len(m.group(1))}>{_h.escape(m.group(2))}</h{len(m.group(1))}>")
+        elif ln.strip():
+            out.append(f"<p>{_h.escape(ln)}</p>")
+    return "".join(out)
+
+
+def _write_draft(path: Path, content: str) -> None:
+    ext = path.suffix.lower()
+    if ext == ".docx":
+        import docx
+
+        d = docx.Document()
+        for ln in content.splitlines():
+            m = re.match(r"^(#{1,3})\s+(.*)", ln)
+            if m:
+                d.add_heading(m.group(2), level=len(m.group(1)))
+            else:
+                d.add_paragraph(ln)
+        d.save(str(path))
+    elif ext == ".pdf":
+        import pymupdf
+
+        story = pymupdf.Story(_md_to_html(content), user_css="body{font-family:serif;font-size:11pt} p{margin:0 0 6pt 0}")
+        writer = pymupdf.DocumentWriter(str(path))
+        rect = pymupdf.paper_rect("letter")
+        where = rect + (54, 54, -54, -54)
+        more = True
+        while more:
+            dev = writer.begin_page(rect)
+            more, _ = story.place(where)
+            story.draw(dev)
+            writer.end_page()
+        writer.close()
+    else:
+        path.write_text(content, encoding="utf-8")
+
+
+@tool(ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False))
+async def save_draft(filename: str, content: str) -> str:
+    """Save work you wrote for the user as a file on their computer (Downloads/Canvas/Drafts), ready to review
+    or to submit with submit_assignment / gradescope_submit (pass the returned path). The extension picks the
+    format: .docx, .pdf, .md, .txt, .py, etc. Lines starting with # become headings in .docx/.pdf. Changes
+    nothing in Canvas or Gradescope."""
+    name = safe(Path(filename).name) or "draft.md"
+    if not Path(name).suffix:
+        name += ".md"
+    d = downloader.root / "Drafts"
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / name
+    await asyncio.to_thread(_write_draft, p, content)
+    return f"Saved {p} ({p.stat().st_size} bytes)"
 
 
 # ---------------- writes (each gated by an on-screen confirmation) ----------------

@@ -7,18 +7,25 @@ Connect **Claude** or **ChatGPT** to your **Canvas LMS** and **Gradescope** acco
 - "Summarize the lecture 5 slides", "Download everything from my chemistry course"
 - "Download Extended Assignment 2 from Gradescope so we can work on it"
 - "Submit my essay.pdf to the Week 3 assignment" (only after you click **Yes** in a pop-up on your computer)
+- "Check what's new" on a schedule, then "work on the next open task": the plugin returns only the changes and
+  the unfinished work, then everything needed for one assignment, then saves the draft for submitting
 
 It runs on your own computer as an [MCP](https://modelcontextprotocol.io) server and uses the official Canvas API.
 Your login stays in your system keychain, and nothing passes through a third-party server.
 
 ## Install
 
+**Windows:** download [`Canvas AI Plugin Setup.exe`](../../raw/main/Canvas%20AI%20Plugin%20Setup.exe) and
+double-click it. If SmartScreen warns, click *More info > Run anyway* (the app isn't code-signed).
+
+**Mac / Linux** (or Windows without the .exe):
+
 1. Download this repository: **Code > Download ZIP**, then unzip it.
 2. Double-click the installer for your computer:
 
 | Computer | Installer |
 |---|---|
-| Windows | `Install (Windows).cmd` (if SmartScreen warns, click *More info > Run anyway*) |
+| Windows | `Install (Windows).cmd` |
 | Mac | `Install (Mac).command` (first time: right-click > *Open* > *Open*) |
 | Linux | `bash install-linux.sh` |
 
@@ -59,10 +66,19 @@ with no open ports and no public URL. You need a ChatGPT plan with **developer m
 | `files`, `read_file`, `read_url` | List and search files; read PDF, Word, PowerPoint, Excel, notebooks, images and links |
 | `download` | Save a file, a course, every course, or a Gradescope assignment (PDF, submission, graded copy) |
 | `gradescope_list`, `gradescope_submission`, `gradescope_get` | Gradescope courses, assignments, scores, rubric, comments |
+| `open_tasks` | Only unfinished work (Canvas and Gradescope), soonest first |
+| `whats_new` | Only what changed since the last check: new assignments, due-date changes, grades, announcements |
+| `assignment_brief` | Everything needed to do one assignment: instructions, rubric, requirements, attached file text (can also save the files) |
+| `save_draft` | Saves the AI's work as .docx, .pdf, .md or code in `Downloads/Canvas/Drafts`, ready to submit |
 | `canvas_get` | Any other read-only Canvas API endpoint |
 | `submit_assignment`, `gradescope_submit`, `upload_file`, `send_message`, `post_discussion_reply` | Writes, each after your **Yes** |
 
-Downloads go to `~/Downloads/Canvas`.
+Downloads go to `~/Downloads/Canvas`. Outputs are compact by default to save tokens. Use `detail=true` on
+`grade_report` and `get_grades` for every assignment, or `read_file` for full documents.
+
+**Scheduled or agent use (e.g. ChatGPT tasks):** call `whats_new` periodically (it's tiny when nothing changed),
+`open_tasks` for the to-do list, then `assignment_brief`, `save_draft` and `submit_assignment` / `gradescope_submit`.
+Submitting still waits for your **Yes** on the computer, so nothing is turned in while you're away.
 
 ## Safety
 
