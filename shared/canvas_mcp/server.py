@@ -1187,7 +1187,7 @@ async def whats_new(mark_seen: bool = True) -> str:
     code = {cid: idx[cid].get("course_code") for cid in cids}
     lines: list[str] = []
     if not old:
-        lines.append(f"Baseline saved: tracking {len(snap)} Canvas and {len(gsnap)} Gradescope assignments in "
+        lines.append(f"{'Baseline saved' if mark_seen else 'No baseline yet (peek only)'}: tracking {len(snap)} Canvas and {len(gsnap)} Gradescope assignments in "
                      f"{len(cids)} current courses. Future calls report only changes. Use open_tasks for to-dos.")
     else:
         prev, gprev = old.get("assign", {}), old.get("gs", {})
