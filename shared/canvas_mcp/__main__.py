@@ -7,7 +7,8 @@
   python -m canvas_mcp gradescope-login sign in to Gradescope
   python -m canvas_mcp claude           register with Claude Desktop
   python -m canvas_mcp chatgpt-setup    set up the ChatGPT connector
-  python -m canvas_mcp chatgpt          run the ChatGPT connector (keep the window open)
+  python -m canvas_mcp chatgpt          run the ChatGPT connector (restarts itself if it stops)
+  python -m canvas_mcp chatgpt-autostart on|off   run it in the background at login
   python -m canvas_mcp check            verify the Canvas sign-in
 """
 from __future__ import annotations
@@ -92,7 +93,15 @@ def main() -> None:
     if cmd == "chatgpt":
         from .setup import run_chatgpt
 
-        sys.exit(run_chatgpt())
+        sys.exit(run_chatgpt(background="--background" in sys.argv))
+    if cmd == "chatgpt-autostart":  # chatgpt-autostart on|off
+        from .setup import set_autostart, start_background
+
+        on = (sys.argv[2] if len(sys.argv) > 2 else "on") != "off"
+        print(("Enabled: " if on else "Disabled: ") + str(set_autostart(on)))
+        if on:
+            start_background()
+        sys.exit(0)
     if cmd == "check":
         sys.exit(_check())
     sys.exit(__doc__)

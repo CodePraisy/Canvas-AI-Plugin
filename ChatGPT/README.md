@@ -16,4 +16,7 @@ In ChatGPT, turn on *Developer mode* (*Settings > Apps & Connectors > Advanced*)
 <https://chatgpt.com/plugins> and choose *+ > Add custom MCP server*. Set *Connection: Tunnel*, pick your tunnel,
 and set *Authentication: none*.
 
-Keep the launcher window open while you use ChatGPT. Its status page is at <http://127.0.0.1:8765/ui>.
+If you said yes to running it in the background, it starts hidden at login (Windows Startup folder, macOS LaunchAgent,
+Linux autostart), restarts itself if it stops, and logs to `~/.canvas_mcp/chatgpt-connector.log`. Turn that on or off
+with `python -m canvas_mcp chatgpt-autostart on|off`. Otherwise keep the launcher window open while you use ChatGPT.
+Starting it twice is harmless: a second copy sees the first and exits. Status page: <http://127.0.0.1:8765/ui>.

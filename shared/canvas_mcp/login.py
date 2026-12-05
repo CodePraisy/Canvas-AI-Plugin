@@ -143,13 +143,21 @@ def gradescope_login() -> int:
 
 
 _last_launch: dict[str, float] = {}
+SUPPRESS = False  # set while the server pre-loads data in the background
 
 
 def launch_login_window(service: str = "canvas") -> bool:
     """Called by the server when a session has expired: opens the sign-in window (at most once per 3 min)."""
-    if time.time() - _last_launch.get(service, 0) < 180:
+    stamp = CONFIG_DIR / f".{service}-login-opened"  # shared by every server process (Claude, ChatGPT)
+    try:
+        recent = time.time() - stamp.stat().st_mtime < 180
+    except OSError:
+        recent = False
+    if SUPPRESS or recent or time.time() - _last_launch.get(service, 0) < 180:
         return False
     _last_launch[service] = time.time()
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    stamp.touch()
     cmd = "login" if service == "canvas" else "gradescope-login"
     kw: dict = {"stdin": subprocess.DEVNULL, "cwd": str(Path.home())}
     if sys.platform == "win32":

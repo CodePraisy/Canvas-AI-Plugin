@@ -151,12 +151,96 @@ You need a ChatGPT plan with developer mode / custom connectors. In ChatGPT:
         return 1
     save_settings(chatgpt=True)
     launcher = make_chatgpt_launcher()
+    auto = _yes("  Run the ChatGPT connector in the background whenever you're signed in to this computer "
+                "(recommended)?", True)
+    if auto:
+        set_autostart(True)
+        start_background()
     print(f"""
-  ChatGPT connector ready. To use it:
-   - Start it with "{launcher.name}" (on your Desktop); keep that window open while you use ChatGPT.
+  ChatGPT connector ready.{" It runs in the background from now on, independent of Claude." if auto else
+                            f' Start it with "{launcher.name}" on your Desktop when you want to use ChatGPT.'}
    - In ChatGPT: chatgpt.com/plugins > + > Add custom MCP server; Connection: Tunnel, pick your tunnel,
      Authentication: none.""")
     return 0
+
+
+# ---------------- background connector (independent of Claude, restarts itself) ----------------
+LOG_FILE = CONFIG_DIR / "chatgpt-connector.log"
+
+
+def _pythonw() -> str:
+    w = Path(sys.executable).with_name("pythonw.exe")
+    return str(w) if IS_WIN and w.exists() else sys.executable
+
+
+def _autostart_path() -> Path:
+    if IS_WIN:
+        return Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup/Canvas for ChatGPT.vbs"
+    if IS_MAC:
+        return Path.home() / "Library/LaunchAgents/com.canvas-ai-plugin.chatgpt.plist"
+    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "autostart/canvas-chatgpt.desktop"
+
+
+def set_autostart(on: bool) -> Path:
+    """Start the ChatGPT connector hidden at login (Windows Startup folder / macOS LaunchAgent / Linux autostart)."""
+    p = _autostart_path()
+    if not on:
+        if IS_MAC and p.exists():
+            subprocess.run(["launchctl", "unload", str(p)], capture_output=True)
+        p.unlink(missing_ok=True)
+        return p
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if IS_WIN:
+        p.write_text(f'CreateObject("WScript.Shell").Run """{_pythonw()}"" -m canvas_mcp chatgpt --background", 0, False\r\n',
+                     encoding="utf-8")
+    elif IS_MAC:
+        p.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.canvas-ai-plugin.chatgpt</string>
+  <key>ProgramArguments</key><array><string>{sys.executable}</string><string>-m</string><string>canvas_mcp</string>
+    <string>chatgpt</string><string>--background</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict></plist>
+""", encoding="utf-8")
+    else:
+        p.write_text(f"[Desktop Entry]\nType=Application\nName=Canvas for ChatGPT\n"
+                     f"Exec=\"{sys.executable}\" -m canvas_mcp chatgpt --background\nX-GNOME-Autostart-enabled=true\n",
+                     encoding="utf-8")
+    return p
+
+
+def start_background() -> None:
+    """Start the connector now, detached from this window (and from Claude), unless it's already running."""
+    if _connector_running():
+        return
+    if IS_MAC and _autostart_path().exists():
+        subprocess.run(["launchctl", "load", str(_autostart_path())], capture_output=True)
+        return
+    kw: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+                "cwd": str(Path.home())}
+    if IS_WIN:
+        kw["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000
+    else:
+        kw["start_new_session"] = True
+    cmd = [_pythonw(), "-m", "canvas_mcp", "chatgpt", "--background"]
+    if IS_WIN:
+        try:  # leave the starting program's job, so closing/restarting it (e.g. Claude) can't stop the connector
+            subprocess.Popen(cmd, **{**kw, "creationflags": kw["creationflags"] | 0x01000000})  # CREATE_BREAKAWAY_FROM_JOB
+            return
+        except OSError:
+            pass
+    subprocess.Popen(cmd, **kw)
+
+
+def _connector_running() -> bool:
+    import httpx
+
+    try:
+        return httpx.get("http://127.0.0.1:8765/readyz", timeout=2).status_code == 200
+    except httpx.HTTPError:
+        return False
 
 
 def make_chatgpt_launcher() -> Path:
@@ -173,19 +257,38 @@ def make_chatgpt_launcher() -> Path:
     return p
 
 
-def run_chatgpt() -> int:
+def run_chatgpt(background: bool = False) -> int:
+    """Run the connector and restart it if it ever stops (network drop, sleep/wake, crash)."""
     exe = tunnel_exe()
     key = get_secret("openai_tunnel_key")
     if not exe.exists() or not key or not PROFILE_DIR.exists():
         print("ChatGPT connector isn't set up yet. Run: python -m canvas_mcp chatgpt-setup")
         return 1
-    print("Canvas connector for ChatGPT is running. Keep this window open while you use ChatGPT (Ctrl+C to stop).")
-    print("Status page: http://127.0.0.1:8765/ui")
-    env = dict(os.environ, CONTROL_PLANE_API_KEY=key)  # this process only; never written to disk
-    try:
-        return subprocess.call([str(exe), "run", "--profile", "canvas", "--profile-dir", str(PROFILE_DIR)], env=env)
-    except KeyboardInterrupt:
+    if _connector_running():
+        print("The Canvas connector for ChatGPT is already running (status: http://127.0.0.1:8765/ui).")
         return 0
+    out = open(LOG_FILE, "a", encoding="utf-8") if background else None  # noqa: SIM115
+    if not background:
+        print("Canvas connector for ChatGPT is running (Ctrl+C to stop). Status: http://127.0.0.1:8765/ui")
+    env = dict(os.environ, CONTROL_PLANE_API_KEY=key)  # this process only; never written to disk
+    flags = 0x08000000 if IS_WIN and background else 0  # CREATE_NO_WINDOW
+    delay = 5
+    while True:
+        started = time.time()
+        try:
+            rc = subprocess.call([str(exe), "run", "--profile", "canvas", "--profile-dir", str(PROFILE_DIR)], env=env,
+                                 stdout=out, stderr=out, creationflags=flags)
+        except KeyboardInterrupt:
+            return 0
+        if _connector_running():  # another copy took over
+            return 0
+        delay = 5 if time.time() - started > 300 else min(delay * 2, 300)
+        msg = f"{time.strftime('%Y-%m-%d %H:%M:%S')} connector exited ({rc}); restarting in {delay}s\n"
+        (out.write(msg), out.flush()) if out else print(msg.strip())
+        try:
+            time.sleep(delay)
+        except KeyboardInterrupt:
+            return 0
 
 
 # ---------------- wizard ----------------

@@ -53,7 +53,10 @@ with no open ports and no public URL. You need a ChatGPT plan with **developer m
 4. In ChatGPT, turn on *Developer mode* (*Settings > Apps & Connectors > Advanced*). Then go to
    <https://chatgpt.com/plugins> and choose *+ > Add custom MCP server*. Set *Connection: Tunnel*, pick your
    tunnel, and set *Authentication: none*.
-5. Start **Start Canvas for ChatGPT** from your Desktop and keep it open while you use ChatGPT. Your computer must be on.
+5. Say **yes** when setup offers to run the connector in the background. It then starts hidden whenever you sign in to
+   your computer and restarts itself if it ever stops. (Otherwise use **Start Canvas for ChatGPT** on your Desktop.)
+   Your computer must be on. Claude and ChatGPT run separately, so either can be used, restarted or closed without
+   affecting the other, and both can be used at the same time.
 
 ## What the AI can do
 
@@ -102,7 +105,8 @@ python -m canvas_mcp login              sign in to Canvas again
 python -m canvas_mcp gradescope-login   sign in to Gradescope again
 python -m canvas_mcp claude             re-register with Claude Desktop
 python -m canvas_mcp chatgpt-setup      set up ChatGPT
-python -m canvas_mcp chatgpt            run the ChatGPT connector
+python -m canvas_mcp chatgpt            run the ChatGPT connector (restarts itself if it stops)
+python -m canvas_mcp chatgpt-autostart on|off   run it hidden in the background at login
 ```
 
 When a session expires, the plugin opens the sign-in window by itself and the AI asks you to log in.

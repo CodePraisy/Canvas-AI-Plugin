@@ -7,6 +7,7 @@ Output is deliberately compact (tables, pruned JSON, excerpts) to keep token use
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import difflib
 import functools
 import json
@@ -76,7 +77,32 @@ resubmit unless asked. Quizzes/exams can't be done.
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True)
 
-mcp = MCPServer("canvas", instructions=INSTRUCTIONS)
+@contextlib.asynccontextmanager
+async def _lifespan(app):
+    task = asyncio.create_task(_prewarm())
+    try:
+        yield {}
+    finally:
+        task.cancel()
+
+
+async def _prewarm() -> None:
+    """Fetch slow-changing data in the background right after start, so the first question is fast."""
+    from . import login
+
+    login.SUPPRESS = True  # never pop a sign-in window just because the app started
+    try:
+        await asyncio.sleep(0.5)
+        cids = await _current_course_ids()
+        await asyncio.gather(*(_course_assignments(c) for c in cids), *(_gs_for_canvas_course(c) for c in cids),
+                             return_exceptions=True)
+    except Exception:  # noqa: BLE001  (not signed in yet, offline, ...): the real call will report it
+        pass
+    finally:
+        login.SUPPRESS = False
+
+
+mcp = MCPServer("canvas", instructions=INSTRUCTIONS, lifespan=_lifespan)
 canvas = Canvas()
 downloader = Downloader(canvas, Path(settings["download_dir"]))
 recipient_names: dict[str, str] = {}
@@ -200,6 +226,41 @@ def _shrink_image(data: bytes, filename: str) -> tuple[bytes, str]:
         return pix.tobytes("png"), "png"
     except Exception:  # noqa: BLE001
         return data, "png"
+
+
+TEXT_CACHE = CONFIG_DIR / "cache" / "text"
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """Write via a temp file + rename, so Claude's and ChatGPT's server processes never see half-written files."""
+    import os
+    import uuid
+
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+async def _file_text(meta: dict) -> tuple[str, list[bytes]]:
+    """(text, images) of a Canvas file. Text is cached on disk by file id + size + modified time, so a file is
+    downloaded and parsed once; files with images are re-read when their images are needed."""
+    import hashlib
+
+    key = hashlib.sha1(f"{meta.get('id')}|{meta.get('size')}|{meta.get('updated_at') or meta.get('modified_at')}"
+                       .encode()).hexdigest()
+    path = TEXT_CACHE / f"{key}.txt"
+    if path.exists():
+        return path.read_text(encoding="utf-8"), []
+    data, ctype = await canvas.download(meta["url"])
+    text, images = await asyncio.to_thread(extract_text, data, meta.get("display_name") or str(meta.get("id")),
+                                           meta.get("content-type") or ctype)
+    if not images:
+        try:
+            TEXT_CACHE.mkdir(parents=True, exist_ok=True)
+            _atomic_write(path, text)
+        except OSError:
+            pass
+    return text, images
 
 
 def _excerpt(text: str, keywords: re.Pattern, limit: int, context: int = 2) -> str:
@@ -617,7 +678,7 @@ async def get_grades(course_id: str | None = None, detail: bool = False) -> str:
         return _tbl(["course_id", "code", "term", "grade", "score"], rows) + \
             "\n(Canvas scores miss Gradescope grades: use grade_report for the real grade.)"
     groups, (gsc, note) = await asyncio.gather(
-        canvas.get_all(f"/courses/{course_id}/assignment_groups", {"include": ["assignments", "submission"]}),
+        _groups_with_assignments(course_id),
         _gs_for_canvas_course(course_id))
     now = datetime.now(timezone.utc)
     parts = [_group_text(g, gsc, detail, now) for g in groups] + _gs_text(gsc, detail) + ([note] if note else [])
@@ -838,8 +899,15 @@ async def read_file(file: str, course_id: str | None = None, start_char: int = 0
         return ["This file has no downloadable URL for your account."]
     if (meta.get("size") or 0) > 150_000_000:
         return [f"File is {meta['size'] / 1e6:.0f} MB; too large to read inline. Use download."]
-    data, ctype = await canvas.download(meta["url"])
     name = meta.get("display_name") or meta.get("filename") or file
+    if kind_of(name, meta.get("content-type") or "") != "image":
+        text, images = await _file_text(meta)
+        if not images or start_char:
+            chunk = text[start_char:start_char + max_chars]
+            end = start_char + len(chunk)
+            return [f"File: {name} (id {meta['id']}, {meta.get('size')} bytes)\nchars {start_char}-{end} of {len(text)}"
+                    + (f" (more: start_char={end})" if end < len(text) else "") + "\n\n" + chunk]
+    data, ctype = await canvas.download(meta["url"])
     return await _read_bytes(data, name, meta.get("content-type") or ctype,
                              f"File: {name} (id {meta['id']}, {meta.get('size')} bytes)", start_char, max_chars)
 
@@ -1027,7 +1095,7 @@ async def grade_report(course_id: str, detail: bool = False) -> str:
             return default
     course, groups, sfiles, spages, (gsc, note) = await asyncio.gather(
         canvas.get(f"/courses/{course_id}", {"include": ["syllabus_body", "term", "total_scores"]}),
-        opt(canvas.get_all(f"/courses/{course_id}/assignment_groups", {"include": ["assignments", "submission"]}), None),
+        opt(_groups_with_assignments(course_id), None),
         opt(canvas.get_all(f"/courses/{course_id}/files", {"search_term": "syllabus"}, max_items=3), []),
         opt(canvas.get_all(f"/courses/{course_id}/pages", {"search_term": "syllabus"}, max_items=2), []),
         _gs_for_canvas_course(course_id))
@@ -1058,8 +1126,7 @@ async def grade_report(course_id: str, detail: bool = False) -> str:
 
     async def file_text(f):
         try:
-            data, ctype = await canvas.download(f["url"])
-            txt, _ = await asyncio.to_thread(extract_text, data, f.get("display_name") or "f", ctype)
+            txt, _ = await _file_text(f)
             return (f"{f['id']} ({f.get('display_name')})", txt)
         except Exception as ex:  # noqa: BLE001
             return (f"file {f.get('display_name')}", f"unreadable: {str(ex)[:120]}")
@@ -1089,11 +1156,59 @@ async def _current_course_ids() -> list[str]:
     return [cid for cid, c in (await _course_index()).items() if _is_current(c)]
 
 
+_ASSIGN_Q = """query($id: ID!, $after: String) { course(id: $id) {
+  assignmentsConnection(first: 100, after: $after, filter: {gradingPeriodId: null}) { pageInfo { hasNextPage endCursor }
+    nodes { _id name dueAt lockAt pointsPossible submissionTypes omitFromFinalGrade assignmentGroupId
+      submissionsConnection(filter: {includeUnsubmitted: true}) { nodes { score submittedAt state excused missing late } } } } } }"""
+
+
+async def _groups_with_assignments(cid: str) -> list[dict]:
+    """Assignment groups (weights, rules) with their assignments and your submissions: same shape as
+    /assignment_groups?include[]=assignments&include[]=submission, but ~10x faster for big courses."""
+    groups, assigns = await asyncio.gather(canvas.get_all(f"/courses/{cid}/assignment_groups"),
+                                           _course_assignments(cid))
+    if assigns and any(a.get("assignment_group_id") is None for a in assigns):  # REST fallback was used
+        return await canvas.get_all(f"/courses/{cid}/assignment_groups", {"include": ["assignments", "submission"]})
+    by: dict[str, list] = {}
+    for a in assigns:
+        by.setdefault(str(a.get("assignment_group_id")), []).append(a)
+    return [{**g, "assignments": by.get(str(g["id"]), [])} for g in groups]
+
+
 async def _course_assignments(cid: str) -> list[dict]:
+    """Assignments + your submission for a course, slimmed to what task tools need. Uses GraphQL (only these
+    fields, ~5x faster than REST, which returns every description); falls back to REST."""
+    key = ("gql-assign", cid)
+    hit = canvas._cached(key)
+    if hit is not None:
+        return hit
     try:
-        return await canvas.get_all(f"/courses/{cid}/assignments", {"include": ["submission"], "order_by": "due_at"})
-    except CanvasError:
-        return []
+        out, after = [], None
+        for _ in range(20):
+            r = await canvas.request("POST", canvas.base + "/api/graphql",
+                                     json={"query": _ASSIGN_Q, "variables": {"id": cid, "after": after}})
+            conn = ((r.json().get("data") or {}).get("course") or {}).get("assignmentsConnection")
+            if conn is None:
+                raise ValueError("no data")
+            for n in conn["nodes"]:
+                sub = ((n.get("submissionsConnection") or {}).get("nodes") or [{}])[0] or {}
+                out.append({"id": n["_id"], "name": n.get("name"), "due_at": n.get("dueAt"), "lock_at": n.get("lockAt"),
+                            "points_possible": n.get("pointsPossible"), "submission_types": n.get("submissionTypes"),
+                            "omit_from_final_grade": n.get("omitFromFinalGrade"),
+                            "assignment_group_id": n.get("assignmentGroupId"),
+                            "submission": {"score": sub.get("score"), "submitted_at": sub.get("submittedAt"),
+                                           "workflow_state": sub.get("state"), "excused": sub.get("excused"),
+                                           "missing": sub.get("missing"), "late": sub.get("late")}})
+            if not conn["pageInfo"]["hasNextPage"]:
+                break
+            after = conn["pageInfo"]["endCursor"]
+        out.sort(key=lambda a: a.get("due_at") or "9999")
+    except (CanvasError, ValueError, KeyError, TypeError):
+        try:
+            out = await canvas.get_all(f"/courses/{cid}/assignments", {"include": ["submission"], "order_by": "due_at"})
+        except CanvasError:
+            return []
+    return canvas._store(key, out)
 
 
 def _done(s: dict) -> bool:
@@ -1129,7 +1244,8 @@ async def open_tasks(days_ahead: int = 14, overdue_days: int = 7) -> str:
             if _done(a.get("submission") or {}) or "none" in (a.get("submission_types") or []) \
                     or "not_graded" in (a.get("submission_types") or []):
                 continue
-            if a.get("locked_for_user") and due < now:
+            lock = _parse_dt(a.get("lock_at"))
+            if (a.get("locked_for_user") or (lock and lock < now)) and due < now:
                 continue
             hits = _gs_match(gsc, a.get("name") or "")
             if any(_gs_done(r) for r in hits):
@@ -1219,7 +1335,7 @@ async def whats_new(mark_seen: bool = True) -> str:
     lines += sorted({n for _, n in gsr if n})
     if mark_seen:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        WATCH_FILE.write_text(json.dumps({"last": now.isoformat(), "assign": snap, "gs": gsnap,
+        _atomic_write(WATCH_FILE, json.dumps({"last": now.isoformat(), "assign": snap, "gs": gsnap,
                                           "ann": sorted(set(old.get("ann", [])) | {str(a.get("id")) for a in anns})[-500:]}),
                               encoding="utf-8")
     return _out("\n".join(lines))
@@ -1279,9 +1395,10 @@ async def assignment_brief(course_id: str, assignment_id: str, max_chars: int = 
     async def ftext(fid):
         try:
             meta = await _file_meta(fid, course_id)
-            data, ctype = await canvas.download(meta["url"])
-            keep(meta.get("display_name") or fid, data)
-            txt, _ = await asyncio.to_thread(extract_text, data, meta.get("display_name") or fid, ctype)
+            if download_materials:
+                data, _ct = await canvas.download(meta["url"])
+                keep(meta.get("display_name") or fid, data)
+            txt, _ = await _file_text(meta)
             return f"## File {meta.get('display_name')} (file {fid})", txt
         except Exception as e:  # noqa: BLE001
             return f"## File {fid}", f"unreadable: {str(e)[:100]}"
